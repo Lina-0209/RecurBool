@@ -1,49 +1,45 @@
 # RecurBool: Boolean Circuit Compilation Toward Photonic Recurrent Computing
 
-**摘要**
+**English** · [简体中文](README.zh-CN.md)
 
-本研究探索循环神经网络向可执行布尔逻辑电路的转换方法，提出 RecurBool，一种面向循环语言模型的精度感知逻辑电路编译框架，旨在为未来具有状态记忆与时序处理能力的光子计算架构提供可验证的逻辑表示。该框架以训练完成并冻结的门控循环单元（GRU）为基础，通过分组量化、逐维码本校准与量化误差补偿，在降低数值表示精度的同时尽可能保持原模型的预测性能。在采用 5-bit 权重与循环状态编码的基础上，RecurBool 将门控计算、非线性映射、算术运算及状态更新转换为门类型和连接关系固定的二输入布尔逻辑电路。编译后的电路保留 GRU 的门控记忆机制，可跨时间步复用，并通过自主状态反馈完成连续字符预测，无需依赖原始浮点模型。实验结果表明，在 text8 完整验证集上，RecurBool 取得 1.7436 BPC，接近原始 FP32 GRU 的 1.7116 BPC；在 WikiText-2 字节级验证中，取得 1.9165 BPB，接近原始模型的 1.8903 BPB。此外，电路实现通过了随机输入及长序列前缀的逐码一致性验证，在所检验的输入及前缀范围内验证了编译电路与相应有限精度参考计算的一致性。上述结果验证了循环语言模型向固定布尔逻辑电路转换的可行性，为进一步研究逻辑电路优化、硬件感知编译以及面向光子器件的循环计算映射提供了方法基础。
+RecurBool compiles a trained gated recurrent unit (GRU) into a fixed circuit of two-input Boolean gates. The circuit reads a character, updates its own encoded state and produces the next character scores. The same wiring runs at every time step.
 
-**关键词：** 循环神经网络；布尔逻辑电路；精度感知编译；低比特量化；光子计算
+This repository contains the method description and editable diagrams. The compiler, checkpoints and evaluation scripts are outside this public release.
 
-## RecurBool：量化校准与逻辑编译
+## From a frozen GRU to a circuit
 
-转换包含两个阶段：
+![Training data calibrates the quantizer. The compiler translates the quantized GRU into a fixed Boolean circuit that feeds its state back at the next step.](docs/figures/recurbool-conversion-pipeline.svg)
 
-1. **量化与校准。** 仅使用训练数据确定固定尺度、状态与候选码本，并补偿部分量化误差。权重、偏置、状态、reset/update门值、候选和输出分数采用5bit编码；码本与固定尺度另计。
-2. **逻辑编译。** 按有限精度规则，将乘加、比较、非线性映射、舍入和饱和展开为固定二输入单比特逻辑门。编译后门类型与连线固定，有限映射不作为不透明的运行时查表算子保留。
+[Open the pipeline diagram](docs/figures/recurbool-conversion-pipeline.svg)
 
-![RecurBool：教师GRU的量化校准、逻辑编译与自主状态反馈](docs/figures/recurbool-conversion-pipeline.svg)
+1. **Calibrate the quantizer.** Training data determines fixed scales and per-dimension codebooks for states and candidates. Error compensation reduces the effect of rounding. Weights, biases, states, gates, candidates and output scores use five-bit codes.
+2. **Compile the arithmetic.** The compiler translates multiply–accumulate operations, comparisons, nonlinear maps, rounding and saturation into two-input gates. It resolves finite maps into gates and wires at compile time.
+3. **Feed the state back.** The next step receives the current character and the previous state code. Inference proceeds without a floating-point teacher.
 
-[查看可编辑 SVG](docs/figures/recurbool-conversion-pipeline.svg)
+## Inside one time step
 
-5bit提供32种编码。对于状态，保存的是等级编号，数值含义由对应维度的码本确定；权重则结合固定尺度解释。量化确定编码的含义，逻辑编译实现这些编码之间的有限计算。
+![The reset and update gates control the candidate and state mixture. The output branch encodes scores relative to their maximum.](docs/figures/recurbool-five-bit-network.svg)
 
-## RecurBool：5bit编码循环网络
+[Open the recurrent network diagram](docs/figures/recurbool-five-bit-network.svg)
 
-下面展开固定电路内部的单步网络结构。输入映射与循环映射分别产生 reset、update 和 candidate 三组分支：
+The reset gate acts after the recurrent affine transformation. The update gate controls how much of the old state passes through and how much of the candidate enters the new state. The readout computes each character’s score relative to the highest score. Decoding and softmax run outside the circuit.
 
-- **Reset重置门**调节候选分支中的循环仿射结果，采用 reset-after-affine 结构。
-- **Update更新门**决定旧状态的保留比例，以及候选内容的写入比例。
-- **候选状态与状态混合**形成新的记忆，并将混合结果重新编码为5bit状态。旧状态保留一条直接参与混合的通路。
-- **输出读出**由新状态产生字符分数，计算各字符分数与最大分数的差，再编码为5bit。分数解码与 Softmax 位于电路外。
+In the diagram, $c_t$ identifies the input character, $k_t$ encodes the state, and $q_t$ encodes the output scores. The arithmetic uses the representative values of the codes. Five bits select one of 32 levels, whose numerical meaning depends on the codebook or scale.
 
-![RecurBool：5bit编码网络的门控、候选、状态混合与输出读出](docs/figures/recurbool-five-bit-network.svg)
+| Quantity | W5S5-I8 representation |
+| --- | --- |
+| Weights, biases, states, gate values, candidates and outputs | 5-bit codes |
+| Input projections, products, tree sums, recurrent and readout mappings, score differences | Up to 8 bits per value |
+| Carry, guard, sticky and overflow signals | Single bits |
+| Scales, codebooks and output levels | Separate metadata |
 
-[查看可编辑 SVG](docs/figures/recurbool-five-bit-network.svg)
+The five-bit encoding describes the values. Total storage also includes scales and codebooks.
 
-图中 $c_t$ 表示当前字符编号，$k_t$ 表示状态编码，$q_t$ 表示输出分数编码。$\hat h_t$ 和 $\hat n_t$ 表示编码对应的状态与候选码本值；公式按这些代表值解释，编码编号不直接作为连续数值相加。`Input`、`Recur` 和 `Readout` 分别表示输入映射、循环映射和输出读出，并包含对应的量化规则。
+## Validation
 
-## 数值边界与循环执行
+| Validation set | Metric | FP32 GRU | RecurBool |
+| --- | --- | ---: | ---: |
+| text8 | Bits per character | 1.7116 | 1.7436 |
+| WikiText-2 | Bits per byte | 1.8903 | 1.9165 |
 
-| 对象 | W5S5-I8中的表示 |
-|---|---|
-| 权重、偏置、状态、门值、候选、输出 | 5bit编码 |
-| 输入线性结果、乘积输出、每级树累加、循环与读出线性结果 | 不超过8bit |
-| 输出最大值与分数差 | 8bit |
-| carry、guard、sticky、overflow | 单比特控制信号 |
-| 固定尺度、码本、指数与输出级别 | 单独记录的静态信息 |
-
-非线性与状态混合可以在有限函数边界融合，再展开成单比特门；图中的功能公式不要求物化一个宽数值中间字。5bit编码也不等于全部存储都仅占每参数5bit，尺度和码本需要另计。
-
-每个时间步复用同一套固定电路。电路接收当前字符与上一状态编码，产生输出分数编码和新状态编码；新状态保存后供下一步使用。循环过程反馈电路自身状态，部署时不需要教师状态注入。
+On the random inputs and long sequence prefixes tested, circuit outputs matched the finite-precision reference bit for bit. The comparison with FP32 above measures the effect of reduced precision. Mapping the circuit to photonic hardware remains a research direction.
